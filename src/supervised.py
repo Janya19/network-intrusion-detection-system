@@ -86,7 +86,7 @@ def train_and_evaluate_supervised(df: pl.DataFrame, model_dir="../models"):
     print(f"XGBoost Average Inference Latency: {xgb_latency_ms:.4f} ms/flow")
     
     if xgb_f1 > 0.95:
-        print("SUCCESS: Target >95% F1-Score achieved.")
+        print("Target F1-Score (>0.95) achieved.")
     
     xgb_model.save_model(os.path.join(model_dir, "xgboost_advanced.xgb"))
     print("\nModels saved to models/ directory.")
