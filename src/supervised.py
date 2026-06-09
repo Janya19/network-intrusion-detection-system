@@ -95,14 +95,19 @@ def train_and_evaluate_supervised(df: pl.DataFrame, model_dir="../models"):
     print("\nModels saved to models/ directory.")
 
 if __name__ == "__main__":
-    from data_ingestion import load_and_clean_data, normalize_and_clip
+    from data_ingestion import load_and_clean_data, fit_and_save_scaler, load_and_apply_scaler
     from feature_eng import engineer_features
     
     data_path = "../data/CICIDS2017.csv"
     if os.path.exists(data_path):
         df = load_and_clean_data(data_path)
         df = engineer_features(df)
-        df = normalize_and_clip(df)
+        
+        # Fit and save scaler, then apply it to training data
+        scaler_path = "../models/scaler_params.pkl"
+        fit_and_save_scaler(df, scaler_path=scaler_path)
+        df = load_and_apply_scaler(df, scaler_path=scaler_path)
+        
         train_and_evaluate_supervised(df)
     else:
         print("Data not found.")

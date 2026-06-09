@@ -1,5 +1,6 @@
 import polars as pl
 import os
+import pickle
 
 def load_and_clean_data(file_path: str) -> pl.DataFrame:
     """
@@ -54,6 +55,95 @@ def load_and_clean_data(file_path: str) -> pl.DataFrame:
 
     return df
 
+def fit_and_save_scaler(df: pl.DataFrame, scaler_path: str = "../models/scaler_params.pkl", target_col: str = "Label") -> dict:
+    """
+    Fits outlier clipping boundaries (1st and 99th percentiles) and Min-Max normalization parameters
+    on the training DataFrame, and saves them to a pickle file.
+    """
+    print(f"Fitting scaler parameters and saving to {scaler_path}...")
+    numerical_cols = [col for col in df.columns if df.schema[col] in [pl.Float64, pl.Float32] and col != target_col]
+    
+    scaler_params = {}
+    
+    for col in numerical_cols:
+        lower_bound = df[col].quantile(0.01)
+        upper_bound = df[col].quantile(0.99)
+        
+        # Calculate min/max after clipping to match eager clipping
+        if lower_bound is not None and upper_bound is not None:
+            clipped_col = pl.when(pl.col(col) < lower_bound).then(lower_bound)\
+                            .when(pl.col(col) > upper_bound).then(upper_bound)\
+                            .otherwise(pl.col(col))
+            temp_df = df.with_columns(clipped_col.alias(col))
+            col_min = temp_df[col].min()
+            col_max = temp_df[col].max()
+        else:
+            lower_bound = None
+            upper_bound = None
+            col_min = df[col].min()
+            col_max = df[col].max()
+            
+        scaler_params[col] = {
+            'lower_bound': lower_bound,
+            'upper_bound': upper_bound,
+            'min': col_min,
+            'max': col_max
+        }
+        
+    os.makedirs(os.path.dirname(scaler_path), exist_ok=True)
+    with open(scaler_path, "wb") as f:
+        pickle.dump(scaler_params, f)
+        
+    print(f"Scaler parameters successfully saved.")
+    return scaler_params
+
+def load_and_apply_scaler(df: pl.DataFrame, scaler_path: str = "../models/scaler_params.pkl", target_col: str = "Label") -> pl.DataFrame:
+    """
+    Loads saved scaling parameters and applies clipping and Min-Max scaling to the DataFrame.
+    """
+    if not os.path.exists(scaler_path):
+        print(f"Warning: Scaler parameters not found at {scaler_path}. Falling back to eager scaling.")
+        return normalize_and_clip(df, target_col)
+        
+    with open(scaler_path, "rb") as f:
+        scaler_params = pickle.load(f)
+        
+    clip_exprs = []
+    norm_exprs = []
+    
+    for col, params in scaler_params.items():
+        if col not in df.columns:
+            continue
+            
+        lower_bound = params['lower_bound']
+        upper_bound = params['upper_bound']
+        col_min = params['min']
+        col_max = params['max']
+        
+        # Step 1: Clipping
+        if lower_bound is not None and upper_bound is not None:
+            clip_expr = pl.when(pl.col(col) < lower_bound).then(lower_bound)\
+                          .when(pl.col(col) > upper_bound).then(upper_bound)\
+                          .otherwise(pl.col(col))\
+                          .alias(col)
+        else:
+            clip_expr = pl.col(col)
+        clip_exprs.append(clip_expr)
+        
+        # Step 2: Normalization
+        if col_max is not None and col_min is not None and col_max > col_min:
+            norm_expr = (((pl.col(col) - col_min) / (col_max - col_min)).alias(col))
+        else:
+            norm_expr = pl.lit(0.0).alias(col)
+        norm_exprs.append(norm_expr)
+        
+    if clip_exprs:
+        df = df.with_columns(clip_exprs)
+    if norm_exprs:
+        df = df.with_columns(norm_exprs)
+        
+    return df
+
 def normalize_and_clip(df: pl.DataFrame, target_col: str = "Label") -> pl.DataFrame:
     """
     Clips extreme outliers (1st and 99th percentile) and normalizes numerical columns using Min-Max scaling.
@@ -95,6 +185,7 @@ def normalize_and_clip(df: pl.DataFrame, target_col: str = "Label") -> pl.DataFr
             norm_exprs.append(pl.lit(0.0).alias(col))
             
     df = df.with_columns(norm_exprs)
+
             
     return df
 
