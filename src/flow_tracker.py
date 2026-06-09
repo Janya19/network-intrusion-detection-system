@@ -341,12 +341,78 @@ FEATURE_ORDER = [
     'Engineered_Packet_Rate', 'Engineered_Byte_Rate', 'Engineered_Fwd_Bwd_Ratio'
 ]
 
+def calculate_severity_score(prediction, confidence, X_row, iso_forest=None):
+    """
+    Calculates a threat severity score from 0 to 100.
+    Factors in:
+      - Supervised class base weight (BENIGN=0, PortScan=35, DDoS=80, Bot=90)
+      - Classifier prediction confidence
+      - Unsupervised Isolation Forest anomaly score
+    """
+    # 1. Base weights per class
+    base_weights = {
+        'BENIGN': 0,
+        'PortScan': 35,
+        'DDoS': 80,
+        'Bot': 90
+    }
+    base_weight = base_weights.get(prediction, 70)
+    
+    # 2. Adjust base weight by classifier confidence
+    severity = base_weight * confidence
+    
+    # 3. Anomaly boost if Isolation Forest is provided
+    if iso_forest is not None:
+        try:
+            # score_samples returns raw scores (e.g. -0.8 to -0.4).
+            # Lower scores (more negative) mean more anomalous.
+            raw_score = iso_forest.score_samples(X_row)[0]
+            # Map raw score to an anomaly intensity factor between 0.0 and 1.0.
+            # Anomaly region is typically below -0.5. Normal is above -0.45.
+            # We map -0.75 or below -> 1.0, -0.45 or above -> 0.0
+            anomaly_intensity = min(1.0, max(0.0, (-raw_score - 0.45) / 0.3))
+            
+            # Predict 1 for normal, -1 for anomaly
+            is_anomaly = iso_forest.predict(X_row)[0] == -1
+            
+            if is_anomaly:
+                # Up to 20 points boost based on intensity
+                severity += 20 * anomaly_intensity
+                
+                # Special case: if predicted BENIGN but flagged as highly anomalous,
+                # we elevate it as a possible zero-day threat
+                if prediction == 'BENIGN' and anomaly_intensity > 0.3:
+                    severity = max(severity, 20.0 + (15.0 * anomaly_intensity))
+        except Exception:
+            # Fallback in case of shape/prediction mismatch
+            pass
+            
+    # Cap score
+    severity_score = min(100.0, max(0.0, float(severity)))
+    return round(severity_score, 1)
+
+def get_severity_label(score):
+    """
+    Returns a severity label and color scheme (background, text) for a given score.
+    """
+    if score <= 10.0:
+        return 'Clear', 'rgba(46, 204, 113, 0.15)', '#2ecc71'
+    elif score <= 40.0:
+        return 'Low', 'rgba(52, 152, 219, 0.15)', '#3498db'
+    elif score <= 70.0:
+        return 'Medium', 'rgba(243, 156, 18, 0.2)', '#f39c12'
+    elif score <= 89.0:
+        return 'High', 'rgba(211, 84, 0, 0.25)', '#d35400'
+    else:
+        return 'Critical', 'rgba(231, 76, 60, 0.3)', '#e74c3c'
+
 class SnifferWorker:
-    def __init__(self, interface, model, le, scaler_path, mock=False):
+    def __init__(self, interface, model, le, scaler_path, iso_forest=None, mock=False):
         self.interface = interface
         self.model = model
         self.le = le
         self.scaler_path = scaler_path
+        self.iso_forest = iso_forest
         self.mock = mock
         self.tracker = LiveFlowTracker(idle_timeout=5.0)
         self.classified_flows = []
@@ -455,8 +521,17 @@ class SnifferWorker:
         probs = self.model.predict_proba(X).max(axis=1)
         pred_label = self.le.inverse_transform(pred_numeric)[0]
         
+        # Calculate severity score and label
+        sev_score = calculate_severity_score(pred_label, probs[0], X, self.iso_forest)
+        sev_label, _, _ = get_severity_label(sev_score)
+        
+        # Zero-day detection label override
+        display_label = pred_label
+        if pred_label == 'BENIGN' and sev_score >= 20.0:
+            display_label = 'SUSPICIOUS_ANOMALY'
+            
         # Track statistics
-        is_threat = (pred_label != "BENIGN")
+        is_threat = (display_label != "BENIGN")
         if is_threat:
             self.alerts_triggered += 1
             
@@ -470,7 +545,9 @@ class SnifferWorker:
                 'protocol': 'TCP' if flow_feats.get('Protocol') == 6 else 'UDP',
                 'packets': int(flow_feats.get('Subflow Fwd Packets') + flow_feats.get('Subflow Bwd Packets')),
                 'bytes': int(flow_feats.get('Subflow Fwd Bytes') + flow_feats.get('Subflow Bwd Bytes')),
-                'prediction': pred_label,
+                'prediction': display_label,
+                'severity_score': sev_score,
+                'severity_label': sev_label,
                 'confidence': float(probs[0]),
                 'raw_features': X # Keep raw features for SHAP explainability
             })

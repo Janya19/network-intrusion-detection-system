@@ -15,7 +15,7 @@ sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..', 's
 
 from feature_eng import engineer_features
 from data_ingestion import load_and_apply_scaler
-from flow_tracker import SnifferWorker
+from flow_tracker import SnifferWorker, calculate_severity_score, get_severity_label
 
 st.set_page_config(page_title="Intelligent Network Intrusion Detection", layout="wide")
 pd.set_option("styler.render.max_elements", 1000000)
@@ -70,17 +70,18 @@ st.markdown("""
 """, unsafe_allow_html=True)
 
 st.title("🛡️ Intelligent Network Intrusion Detection System")
-st.markdown("An AI-driven Network Security operations suite leveraging XGBoost classifiers, Polars acceleration, and SHAP explainability.")
+st.markdown("An AI-driven Network Security operations suite leveraging XGBoost classifiers, Isolation Forest anomalies, and SHAP explainability.")
 
-# Load Model and LabelEncoder
+# Load Models and LabelEncoder
 @st.cache_resource
-def load_model_and_encoder():
+def load_models_and_encoder():
     model_path = os.path.join(os.path.dirname(__file__), '..', 'models', 'xgboost_advanced.xgb')
     encoder_path = os.path.join(os.path.dirname(__file__), '..', 'models', 'label_encoder.pkl')
     scaler_path = os.path.join(os.path.dirname(__file__), '..', 'models', 'scaler_params.pkl')
+    iso_path = os.path.join(os.path.dirname(__file__), '..', 'models', 'isolation_forest.pkl')
     
-    if not os.path.exists(model_path) or not os.path.exists(encoder_path):
-        return None, None, None
+    if not os.path.exists(model_path) or not os.path.exists(encoder_path) or not os.path.exists(iso_path):
+        return None, None, None, None
         
     model = xgb.XGBClassifier()
     model.load_model(model_path)
@@ -88,20 +89,28 @@ def load_model_and_encoder():
     with open(encoder_path, 'rb') as f:
         le = pickle.load(f)
         
-    return model, le, scaler_path
+    with open(iso_path, 'rb') as f:
+        iso_forest = pickle.load(f)
+        
+    return model, le, scaler_path, iso_forest
 
-model, le, scaler_path = load_model_and_encoder()
+model, le, scaler_path, iso_forest = load_models_and_encoder()
 
-if model is None or le is None or scaler_path is None:
-    st.error("Model, LabelEncoder, or Scaler parameters not found. Please ensure they exist in models/ directory.")
+if model is None or le is None or scaler_path is None or iso_forest is None:
+    st.error("Model, LabelEncoder, Scaler, or Anomaly Forest parameters not found. Please ensure they exist in models/ directory.")
     st.stop()
 
 # Local SHAP explainer function for single flows
 def plot_local_shap(model, le, X_row, predicted_label):
     try:
         explainer = shap.TreeExplainer(model)
-        shap_values = explainer.shap_values(X_row)
-        class_idx = list(le.classes_).index(predicted_label)
+        # Drop metadata column prefixes starting with '_' if present
+        X_clean = X_row[[c for c in X_row.columns if not c.startswith('_')]]
+        shap_values = explainer.shap_values(X_clean)
+        
+        # If display label is SUSPICIOUS_ANOMALY, we explain the BENIGN output of the supervised model
+        class_label = 'BENIGN' if predicted_label == 'SUSPICIOUS_ANOMALY' else predicted_label
+        class_idx = list(le.classes_).index(class_label)
         
         # Handle different SHAP output formats (list or 3D numpy array)
         if isinstance(shap_values, list):
@@ -112,7 +121,7 @@ def plot_local_shap(model, le, X_row, predicted_label):
             sv = shap_values[0]
             
         fig, ax = plt.subplots(figsize=(10, 4.5))
-        features = X_row.columns
+        features = X_clean.columns
         # Get top 8 absolute contributors
         indices = np.argsort(np.abs(sv))[-8:]
         
@@ -120,7 +129,7 @@ def plot_local_shap(model, le, X_row, predicted_label):
         colors = ['#ff4d4d' if val > 0 else '#2ecc71' for val in sv[indices]]
         
         ax.barh(np.array(features)[indices], sv[indices], color=colors)
-        ax.set_title(f"Feature Contributions for Class: {predicted_label}", fontsize=12, color='white')
+        ax.set_title(f"Feature Contributions for Class: {class_label}", fontsize=12, color='white')
         ax.set_xlabel("SHAP Impact Value", color='white')
         ax.tick_params(colors='white')
         ax.grid(True, linestyle='--', alpha=0.1)
@@ -131,6 +140,14 @@ def plot_local_shap(model, le, X_row, predicted_label):
     except Exception as e:
         st.error(f"Could not compute SHAP plot: {e}")
         return None
+
+# Styling helper for severity levels
+def style_severity_level(val):
+    if val == 'Critical': return 'background-color: rgba(231, 76, 60, 0.3); color: #ff4d4d; font-weight: bold;'
+    elif val == 'High': return 'background-color: rgba(211, 84, 0, 0.25); color: #ff9f43; font-weight: bold;'
+    elif val == 'Medium': return 'background-color: rgba(243, 156, 18, 0.2); color: #f39c12; font-weight: bold;'
+    elif val == 'Low': return 'background-color: rgba(52, 152, 219, 0.15); color: #54a0ff; font-weight: bold;'
+    return 'background-color: rgba(46, 204, 113, 0.15); color: #2ecc71;'
 
 # Tabs
 tab1, tab2 = st.tabs(["📁 Batch Capture Analysis", "📡 Live NIDS (Packet Sniffer)"])
@@ -160,8 +177,8 @@ with tab1:
                     # Apply fixed scaling boundaries instead of eager normalization (Bug Fix)
                     df_normalized = load_and_apply_scaler(df_features, scaler_path=scaler_path)
                 
-                st.write("### Intrusion Detection Results")
-                with st.spinner("Running XGBoost Inference..."):
+                st.write("### Intrusion Detection & Severity Scoring Results")
+                with st.spinner("Running Supervised & Unsupervised Inference..."):
                     df_pd = df_normalized.to_pandas()
                     if "Label" in df_pd.columns:
                         X = df_pd.drop(columns=["Label"])
@@ -176,18 +193,45 @@ with tab1:
                     probs = model.predict_proba(X).max(axis=1) 
                     pred_labels = le.inverse_transform(pred_numeric)
                     
+                    # Calculate composite severity scores for the batch
+                    severity_scores = []
+                    severity_labels = []
+                    display_predictions = []
+                    
+                    for idx in range(len(X)):
+                        row_features = X.iloc[[idx]]
+                        pred = pred_labels[idx]
+                        conf = probs[idx]
+                        
+                        score = calculate_severity_score(pred, conf, row_features, iso_forest)
+                        label, _, _ = get_severity_label(score)
+                        
+                        display_pred = pred
+                        if pred == 'BENIGN' and score >= 20.0:
+                            display_pred = 'SUSPICIOUS_ANOMALY'
+                            
+                        severity_scores.append(score)
+                        severity_labels.append(label)
+                        display_predictions.append(display_pred)
+                    
                     display_df = X.copy()
-                    display_df["Prediction"] = ["Normal" if p == "BENIGN" else f"Attack ({p})" for p in pred_labels]
+                    display_df["Prediction"] = display_predictions
+                    display_df["Severity Score"] = severity_scores
+                    display_df["Severity Level"] = severity_labels
                     display_df["Confidence Score"] = probs
                     
-                    st.dataframe(display_df.style.map(
-                        lambda x: "background-color: rgba(255, 77, 77, 0.25)" if isinstance(x, str) and "Attack" in x else "",
-                        subset=["Prediction"]
-                    ))
+                    # Order columns nicely to show predictions first
+                    cols_front = ["Prediction", "Severity Score", "Severity Level", "Confidence Score"]
+                    display_df = display_df[cols_front + [c for c in display_df.columns if c not in cols_front]]
                     
-                    malicious_count = sum(p != "BENIGN" for p in pred_labels)
+                    st.dataframe(display_df.style.map(
+                        style_severity_level,
+                        subset=["Severity Level"]
+                    ), height=350)
+                    
+                    malicious_count = sum(p != "BENIGN" for p in display_predictions)
                     if malicious_count > 0:
-                        st.warning(f"Detected {malicious_count} malicious flows out of {len(pred_numeric)}.")
+                        st.warning(f"Detected {malicious_count} malicious/anomalous flows out of {len(pred_numeric)}.")
                     else:
                         st.success("All flows classified as BENIGN (Normal).")
                 
@@ -239,7 +283,7 @@ with tab2:
     
     # SNIFFER WORKER LIFECYCLE CONTROLLER
     if start_col.button("Start NIDS", use_container_width=True, disabled=st.session_state.get("sniffing_active", False)):
-        worker = SnifferWorker(selected_iface, model, le, scaler_path, mock=mock_mode)
+        worker = SnifferWorker(selected_iface, model, le, scaler_path, iso_forest=iso_forest, mock=mock_mode)
         worker.start()
         st.session_state.sniffer_worker = worker
         st.session_state.sniffing_active = True
@@ -256,6 +300,10 @@ with tab2:
     if st.session_state.get("sniffing_active", False) and "sniffer_worker" in st.session_state:
         worker = st.session_state.sniffer_worker
         stats = worker.get_stats()
+        flows = stats['flows']
+        
+        # Calculate running stats
+        avg_severity = np.mean([f['severity_score'] for f in flows]) if flows else 0.0
         
         # KPI Metrics Layout
         card_col1, card_col2, card_col3 = st.columns(3)
@@ -264,11 +312,15 @@ with tab2:
         with card_col2:
             st.metric(label="Active Tracking Flows", value=stats['active'])
         with card_col3:
-            st.metric(label="Alerts / Intrusions Triggered", value=stats['alerts'], delta=f"+{stats['alerts']}" if stats['alerts'] > 0 else "0", delta_color="inverse")
+            st.metric(
+                label="Avg Threat Severity (0-100)", 
+                value=f"{avg_severity:.1f}", 
+                delta=f"+{stats['alerts']} Intrusions" if stats['alerts'] > 0 else "0 Alerts",
+                delta_color="inverse"
+            )
             
         # Alerts Console
         st.write("### Live Alerts Logs")
-        flows = stats['flows']
         
         if not flows:
             st.info("Sniffer running. Waiting for network flows to complete/expire...")
@@ -279,14 +331,18 @@ with tab2:
             df_display = df_live.drop(columns=['raw_features'])
             df_display = df_display.iloc[::-1] # Show newest first
             
+            # Select column order to emphasize severity
+            display_cols = ['timestamp', 'src_ip', 'sport', 'dst_ip', 'dport', 'protocol', 'prediction', 'severity_score', 'severity_label', 'confidence']
+            df_display = df_display[display_cols]
+            
             st.dataframe(df_display.style.map(
-                lambda x: "background-color: rgba(255, 77, 77, 0.25)" if isinstance(x, str) and x != "BENIGN" else "background-color: rgba(46, 204, 113, 0.15)" if x == "BENIGN" else "",
-                subset=["prediction"]
+                style_severity_level,
+                subset=["severity_label"]
             ), height=250)
             
             # Local Explainability Panel
             st.write("### On-Demand Packet Investigation")
-            alert_indices = [f"[{i}] {flow['timestamp']} | {flow['src_ip']}:{flow['sport']} -> {flow['dst_ip']}:{flow['dport']} | {flow['prediction']}" for i, flow in enumerate(flows)]
+            alert_indices = [f"[{i}] {flow['timestamp']} | {flow['src_ip']}:{flow['sport']} -> {flow['dst_ip']}:{flow['dport']} | {flow['prediction']} (Severity: {flow['severity_score']})" for i, flow in enumerate(flows)]
             selected_alert_str = st.selectbox("Select Active Alert to Investigate", alert_indices, index=len(alert_indices)-1)
             
             if selected_alert_str:
@@ -294,6 +350,7 @@ with tab2:
                 selected_flow = flows[selected_idx]
                 
                 st.write(f"**Investigating flow:** `{selected_flow['src_ip']}:{selected_flow['sport']} -> {selected_flow['dst_ip']}:{selected_flow['dport']}` ({selected_flow['protocol']})")
+                st.write(f"**Model Confidence:** `{selected_flow['confidence']:.2%}` | **Severity level:** `{selected_flow['severity_label']}` (`{selected_flow['severity_score']}/100`)")
                 
                 if st.button("Generate SHAP Explainability Plot"):
                     with st.spinner("Computing local feature contribution values..."):
