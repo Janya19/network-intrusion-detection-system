@@ -80,6 +80,12 @@ To start the Streamlit interactive dashboard:
 streamlit run app/main.py
 ```
 
+#### Live Interactive NIDS (Network Intrusion Detection System)
+The dashboard includes a real-time Live NIDS tab to monitor active network cards:
+*   **Interface Selection**: Capture live network traffic from interfaces like `eth0`, `lo`, etc.
+*   **Rootless Simulation**: Includes a built-in mock packet generator to simulate and test attack detections without requiring root socket privileges.
+*   **On-Demand Explainability**: Click any active alert to run local SHAP explanation plots instantly in the dashboard.
+
 ### 5. Running via Docker
 ```bash
 docker build -t network-ids-dashboard .
