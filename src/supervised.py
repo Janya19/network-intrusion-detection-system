@@ -22,16 +22,20 @@ def train_and_evaluate_supervised(df: pl.DataFrame, model_dir="../models"):
     X = df_pd.drop(columns=["Label"])
     y_raw = df_pd["Label"]
     
-    # Encode labels (0: BENIGN, 1: Attack) for binary classification
-    # To handle multi-class, we map BENIGN to 0 and everything else to 1 for the primary intrusion detection
-    # Alternatively, we can do full multi-class. Let's do binary first as it's standard for anomaly detection comparison.
-    y_binary = (y_raw != 'BENIGN').astype(int)
+    # Encode labels for multi-class classification
+    le = LabelEncoder()
+    y_encoded = le.fit_transform(y_raw)
     
-    X_train, X_test, y_train, y_test = train_test_split(X, y_binary, test_size=0.2, random_state=42, stratify=y_binary)
+    # Save LabelEncoder for app decoding
+    with open(os.path.join(model_dir, "label_encoder.pkl"), "wb") as f:
+        pickle.dump(le, f)
+    
+    X_train, X_test, y_train, y_test = train_test_split(X, y_encoded, test_size=0.2, random_state=42, stratify=y_encoded)
     
     print(f"Training data shape: {X_train.shape}")
     print(f"Testing data shape: {X_test.shape}")
-    print(f"Class imbalance in train: {y_train.value_counts(normalize=True).to_dict()}")
+    import pandas as pd
+    print(f"Class imbalance in train: {pd.Series(y_train).value_counts(normalize=True).to_dict()}")
 
     # 1. Baseline: Random Forest
     print("\n--- Training Random Forest Baseline ---")
@@ -47,7 +51,7 @@ def train_and_evaluate_supervised(df: pl.DataFrame, model_dir="../models"):
     rf_infer_time = time.time() - start_infer
     rf_latency_ms = (rf_infer_time / len(X_test)) * 1000
     
-    print(f"Random Forest F1-Score: {f1_score(y_test, rf_preds):.4f}")
+    print(f"Random Forest Macro F1-Score: {f1_score(y_test, rf_preds, average='macro'):.4f}")
     print(f"Random Forest Average Inference Latency: {rf_latency_ms:.4f} ms/flow")
     
     with open(os.path.join(model_dir, "random_forest_baseline.pkl"), "wb") as f:
@@ -55,16 +59,15 @@ def train_and_evaluate_supervised(df: pl.DataFrame, model_dir="../models"):
 
     # 2. Advanced: XGBoost
     print("\n--- Training XGBoost Classifier ---")
-    # Scale_pos_weight helps with class imbalance
-    scale_pos_weight = (y_train == 0).sum() / (y_train == 1).sum()
     
     xgb_model = xgb.XGBClassifier(
         n_estimators=100,
         max_depth=6,
         learning_rate=0.1,
-        scale_pos_weight=scale_pos_weight,
+        objective='multi:softprob',
+        num_class=len(le.classes_),
         use_label_encoder=False,
-        eval_metric='logloss',
+        eval_metric='mlogloss',
         random_state=42,
         n_jobs=-1
     )
@@ -79,10 +82,10 @@ def train_and_evaluate_supervised(df: pl.DataFrame, model_dir="../models"):
     xgb_infer_time = time.time() - start_infer
     xgb_latency_ms = (xgb_infer_time / len(X_test)) * 1000
     
-    xgb_f1 = f1_score(y_test, xgb_preds)
-    print(f"XGBoost Precision: {precision_score(y_test, xgb_preds):.4f}")
-    print(f"XGBoost Recall: {recall_score(y_test, xgb_preds):.4f}")
-    print(f"XGBoost F1-Score: {xgb_f1:.4f}")
+    xgb_f1 = f1_score(y_test, xgb_preds, average='macro')
+    print(f"XGBoost Precision (Macro): {precision_score(y_test, xgb_preds, average='macro', zero_division=0):.4f}")
+    print(f"XGBoost Recall (Macro): {recall_score(y_test, xgb_preds, average='macro', zero_division=0):.4f}")
+    print(f"XGBoost F1-Score (Macro): {xgb_f1:.4f}")
     print(f"XGBoost Average Inference Latency: {xgb_latency_ms:.4f} ms/flow")
     
     if xgb_f1 > 0.95:

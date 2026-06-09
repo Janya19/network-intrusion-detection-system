@@ -44,7 +44,7 @@ def load_and_clean_data(file_path: str) -> pl.DataFrame:
                 .alias(col)
             )
         else:
-            exprs.append(pl.col(col))
+            exprs.append(pl.col(col).str.to_uppercase().alias(col))
 
     df_lazy = df_lazy.with_columns(exprs)
 
@@ -111,7 +111,7 @@ def generate_eda_summary(df: pl.DataFrame, target_col: str = "Label"):
     
     print("\nClass Distribution (Normal vs Malicious):")
     if target_col in df.columns:
-        class_dist = df.group_by(target_col).count().sort("count", descending=True)
+        class_dist = df.group_by(target_col).len(name="count").sort("count", descending=True)
         total_rows = df.height
         for row in class_dist.iter_rows():
             label = row[0]

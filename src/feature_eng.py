@@ -13,8 +13,8 @@ def engineer_features(df: pl.DataFrame) -> pl.DataFrame:
         "Flow Duration",
         "Total Fwd Packets",
         "Total Backward Packets",
-        "Total Length of Fwd Packets",
-        "Total Length of Bwd Packets"
+        "Fwd Packets Length Total",
+        "Bwd Packets Length Total"
     ]
     
     # Check if required columns exist (case-insensitive and whitespace stripped check already done in Stage 1)
@@ -38,7 +38,7 @@ def engineer_features(df: pl.DataFrame) -> pl.DataFrame:
     print("  - Calculating Byte Rate...")
     df = df.with_columns(
         (
-            (pl.col("Total Length of Fwd Packets") + pl.col("Total Length of Bwd Packets")) / 
+            (pl.col("Fwd Packets Length Total") + pl.col("Bwd Packets Length Total")) / 
             ((pl.col("Flow Duration") / 1e6) + 1e-6)
         ).alias("Engineered_Byte_Rate")
     )
@@ -56,8 +56,8 @@ def engineer_features(df: pl.DataFrame) -> pl.DataFrame:
         "Flow Duration", 
         "Total Fwd Packets", 
         "Total Backward Packets",
-        "Total Length of Fwd Packets",
-        "Total Length of Bwd Packets"
+        "Fwd Packets Length Total",
+        "Bwd Packets Length Total"
     ]
     
     print(f"  - Dropping {len(cols_to_drop)} raw features to optimize latency...")

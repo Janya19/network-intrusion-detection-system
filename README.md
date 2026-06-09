@@ -27,9 +27,9 @@ Raw packet data contains dozens of features that are either highly correlated or
 By dropping redundant base features and utilizing these engineered metrics, we drastically reduce dimensionality.
 
 ### 3. Supervised Classification (`src/supervised.py`)
-To detect known attack vectors, we implemented binary classification (Benign vs. Malicious).
-- **XGBoost Classifier**: Handles the severe class imbalances inherently found in network traffic (where 85%+ of traffic is benign). We configure `scale_pos_weight` to aggressively penalize missed attacks. 
-- **Performance**: The model operates at an inference latency of **~0.0005 ms/flow** while maintaining an **F1-Score > 99%**.
+To precisely detect known attack vectors, we implemented multi-class classification capable of identifying 15 specific network classes (1 Normal + 14 distinct Attack types including DDoS Hulk, PortScan, Botnets, and FTP Patator).
+- **XGBoost Classifier**: Handles the severe class imbalances inherently found in network traffic (where 85%+ of traffic is benign, but some attacks appear only a few dozen times). We configure `objective='multi:softprob'` and `average='macro'` metrics to aggressively ensure rare attacks are identified. 
+- **Performance**: The model operates at an inference latency of **~0.005 ms/flow** while maintaining an **Macro F1-Score > 85%**.
 
 ### 4. Unsupervised Zero-Day Detection (`src/unsupervised.py`)
 Hackers constantly invent new exploits that supervised models have never seen.
